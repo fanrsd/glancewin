@@ -39,8 +39,10 @@ import pywintypes  # type: ignore
 import ntsecuritycon  # type: ignore
 import win32api  # type: ignore
 import win32file  # type: ignore
+import win32gui  # type: ignore
 import win32pipe  # type: ignore
 import win32security  # type: ignore
+import win32ts  # type: ignore
 
 
 def win32api_get_last_error() -> int:
@@ -60,6 +62,13 @@ FACE_WAIT_S = 2.5
 
 # How long a camera opened by ``prepare`` stays on if no scan follows.
 PREPARE_HOLD_S = 15.0
+
+# Windows selects the tile by itself the moment the session locks. Ignore
+# ``prepare`` for this long, so the webcam does not light up as the user leaves.
+LOCK_GRACE_S = 5.0
+
+WM_WTSSESSION_CHANGE = 0x02B1
+WTS_SESSION_LOCK = 7
 
 
 def _build_pipe_sa() -> win32security.SECURITY_ATTRIBUTES:
@@ -105,6 +114,7 @@ class FaceService:
         # Kept open when persistent_camera=True, else closed after each reply.
         self._cam: Camera | None = None
         self._hold: threading.Timer | None = None  # closes a prepared camera
+        self._locked_at = float("-inf")  # time.monotonic() of the last lock
         self._started_at = time.time()
         # When the enrollment wizard is running it needs exclusive access to
         # the webcam. ``_camera_paused_until`` holds an epoch timestamp: probes
@@ -135,6 +145,9 @@ class FaceService:
         """Open the webcam ahead of a scan; close it if none comes."""
         if self._camera_leased_out():
             return
+        if time.monotonic() - self._locked_at < LOCK_GRACE_S:
+            log.info("prepare ignored: the session was only just locked")
+            return
         with self._cam_lock:
             if self._cam is not None:  # already on; do not extend the hold
                 return
@@ -158,6 +171,33 @@ class FaceService:
                 log.info("no scan followed prepare; camera closed")
                 self._release_camera()
 
+    def _on_lock(self) -> None:
+        self._locked_at = time.monotonic()
+        log.info("session locked")
+        with self._cam_lock:
+            # The tile's prepare can beat this notification.
+            if self._hold is not None:
+                self._release_camera()
+
+    def _watch_lock(self) -> None:
+        """Report session locks to _on_lock; runs a message loop forever."""
+        def on_change(_hwnd, _msg, event, _session):
+            if event == WTS_SESSION_LOCK:
+                self._on_lock()
+            return 0
+
+        try:
+            wc = win32gui.WNDCLASS()
+            wc.lpszClassName = "FaceUnlockLockWatch"
+            wc.lpfnWndProc = {WM_WTSSESSION_CHANGE: on_change}
+            win32gui.RegisterClass(wc)
+            hwnd = win32gui.CreateWindow(wc.lpszClassName, "", 0, 0, 0, 0, 0, 0, 0, 0, None)
+            win32ts.WTSRegisterSessionNotification(hwnd, win32ts.NOTIFY_FOR_THIS_SESSION)
+        except Exception as e:
+            log.warning("lock detection unavailable: %s", e)
+            return
+        win32gui.PumpMessages()
+
     # ---------- core ops ----------
 
     def _capture_and_verify(self) -> tuple[bool, float, bool]:
@@ -168,8 +208,12 @@ class FaceService:
         judged = 0
         best = 1.0
         real_seen = False
+        no_face = 0
+        spoof = 0
         with self._cam_lock:
+            t0 = time.monotonic()
             cam = self._get_camera()
+            opened = time.monotonic() - t0
             # drain stale buffered frames
             for _ in range(2):
                 cam.read()
@@ -186,10 +230,12 @@ class FaceService:
                     judged += 1
                     continue
                 if result is None:  # nobody in frame yet
+                    no_face += 1
                     real_seen = True
                     continue
                 judged += 1
                 ok, dist, real = result
+                spoof += not real
                 real_seen = real_seen or real
                 if dist < best:
                     best = dist
@@ -197,6 +243,9 @@ class FaceService:
                     matches += 1
                     if matches >= self.cfg.verify_required:
                         return True, best, True
+        log.info("no match: camera %.2fs, %d frames without a face, %d judged "
+                 "(%d spoof, %d matched), best distance %.3f",
+                 opened, no_face, judged, spoof, matches, best)
         return False, best, real_seen
 
     def _presence_probe(self) -> tuple[bool, bool]:
@@ -438,6 +487,7 @@ class FaceService:
         log.info("FaceService starting; pipe=%s", PIPE_NAME)
         if self.cfg.warmup_on_start:
             self._warmup()
+        threading.Thread(target=self._watch_lock, daemon=True).start()
 
         while not self._stop.is_set():
             try:

@@ -2,7 +2,7 @@
 import unittest
 from unittest import mock
 
-from face_service import service
+from face_service import camera, service
 from face_service.config import Config
 
 STRANGER = (False, 1.2, True)
@@ -80,10 +80,39 @@ class PrepareTest(unittest.TestCase):
         self.assertIsNotNone(self.svc._cam)
         self.svc._release_camera()
 
+    def test_prepare_is_ignored_only_just_after_a_lock(self):
+        self.svc._on_lock()
+        self.svc._prepare_camera()
+        self.assertIsNone(self.svc._cam)
+        self.svc._locked_at -= service.LOCK_GRACE_S
+        self.svc._prepare_camera()
+        self.assertIsNotNone(self.svc._cam)
+        self.svc._release_camera()
+
+    def test_lock_closes_a_camera_prepared_before_the_notification(self):
+        self.svc._prepare_camera()
+        self.svc._on_lock()
+        self.cam.close.assert_called_once()
+        self.assertIsNone(self.svc._cam)
+
     def test_no_prepare_while_enrollment_owns_the_camera(self):
         self.svc._handle({"cmd": "pause_camera", "seconds": 60})
         self.svc._prepare_camera()
         self.assertIsNone(self.svc._cam)
+
+
+class CameraTest(unittest.TestCase):
+    def test_stalled_backend_is_read_once_then_skipped(self):
+        stalled, good = mock.Mock(), mock.Mock()
+        stalled.read.return_value = (False, None)
+        good.read.return_value = (True, None)
+        with mock.patch.object(camera.cv2, "VideoCapture", side_effect=[stalled, good]), \
+             mock.patch.object(camera.Camera, "STALL_S", -1), \
+             mock.patch.object(camera.Camera, "_warmup"):
+            cam = camera.Camera()
+            cam.open()
+        stalled.read.assert_called_once()
+        self.assertIs(cam._cap, good)
 
 
 if __name__ == "__main__":

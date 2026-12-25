@@ -7,6 +7,8 @@ import numpy as np
 class Camera:
     """Thin wrapper over cv2.VideoCapture with open/close safety."""
 
+    STALL_S = 5.0
+
     def __init__(self, index: int = 0, warmup_frames: int = 10):
         self.index = index
         self.warmup_frames = warmup_frames
@@ -30,9 +32,14 @@ class Camera:
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 ok = False
                 for _ in range(5):
+                    t0 = time.monotonic()
                     ret, _ = cap.read()
                     if ret:
                         ok = True
+                        break
+                    # A webcam that fails to wake makes MSMF block for 10s
+                    # per read. Try the next backend, not the same wait again.
+                    if time.monotonic() - t0 > self.STALL_S:
                         break
                     time.sleep(0.1)
                 if ok:

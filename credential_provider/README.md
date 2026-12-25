@@ -47,8 +47,10 @@ tile should appear.
 
 1. User selects the Face Unlock tile on lock screen.
 2. `SetSelected` sends `{"cmd":"prepare"}` in the background. The service
-   opens the webcam and closes it after 15 s if no scan follows. Nothing is
-   verified until the user presses the arrow.
+   opens the webcam and closes it after 15 s if no scan follows. It ignores
+   the request during the first 5 s after a lock, because Windows selects the
+   tile by itself at that moment. Nothing is verified until the user presses
+   the arrow.
 3. `GetSerialization` opens `\\.\pipe\FaceUnlock`, sends
    `{"cmd":"unlock"}`, and waits up to 12 s.
 4. `FaceService` performs the camera capture + OpenCV SFace verify +
