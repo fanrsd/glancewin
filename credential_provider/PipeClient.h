@@ -19,4 +19,14 @@ bool RequestUnlock(std::wstring& username,
                    std::wstring& domain,
                    std::string& errorOut);
 
+// The parsing half of RequestUnlock.
+bool ParseUnlockReply(const std::string& resp,
+                      std::wstring& username,
+                      std::wstring& password,
+                      std::wstring& domain,
+                      std::string& errorOut);
+
+// Ask the service to start opening the webcam. Returns immediately.
+void RequestPrepare();
+
 }  // namespace FaceUnlock

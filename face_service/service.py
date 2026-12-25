@@ -54,6 +54,13 @@ from .recognizer import Recognizer
 
 log = logging.getLogger(__name__)
 
+# How long a verify waits for a face to show up. Only frames without a face
+# are free; every judged face still counts against ``verify_frames``.
+FACE_WAIT_S = 2.5
+
+# How long a camera opened by ``prepare`` stays on if no scan follows.
+PREPARE_HOLD_S = 15.0
+
 
 def _build_pipe_sa() -> win32security.SECURITY_ATTRIBUTES:
     """Pipe ACL: only this user and SYSTEM.
@@ -95,7 +102,9 @@ class FaceService:
         self.detector = FaceDetector()
         self._stop = threading.Event()
         self._cam_lock = threading.Lock()
-        self._cam: Camera | None = None  # kept open when persistent_camera=True
+        # Kept open when persistent_camera=True, else closed after each reply.
+        self._cam: Camera | None = None
+        self._hold: threading.Timer | None = None  # closes a prepared camera
         self._started_at = time.time()
         # When the enrollment wizard is running it needs exclusive access to
         # the webcam. ``_camera_paused_until`` holds an epoch timestamp: probes
@@ -107,16 +116,47 @@ class FaceService:
         return time.time() < self._camera_paused_until
 
     def _get_camera(self) -> Camera:
-        """Return the shared persistent camera, opening it if needed."""
+        """Return the shared camera, opening it if needed."""
         if self._cam is None:
-            self._cam = Camera(self.cfg.camera_index, self.cfg.camera_warmup_frames)
-            self._cam.open()
+            cam = Camera(self.cfg.camera_index, self.cfg.camera_warmup_frames)
+            cam.open()
+            self._cam = cam
         return self._cam
 
     def _release_camera(self) -> None:
+        if self._hold is not None:
+            self._hold.cancel()
+            self._hold = None
         if self._cam is not None:
             self._cam.close()
             self._cam = None
+
+    def _prepare_camera(self) -> None:
+        """Open the webcam ahead of a scan; close it if none comes."""
+        if self._camera_leased_out():
+            return
+        with self._cam_lock:
+            if self._cam is not None:  # already on; do not extend the hold
+                return
+            t0 = time.monotonic()
+            try:
+                self._get_camera()
+            except Exception as e:
+                log.warning("camera prepare failed: %s", e)
+                return
+            log.info("camera prepared in %.2fs", time.monotonic() - t0)
+            if not self.cfg.persistent_camera:
+                self._hold = threading.Timer(PREPARE_HOLD_S, self._hold_expired)
+                self._hold.daemon = True
+                self._hold.start()
+
+    def _hold_expired(self) -> None:
+        with self._cam_lock:
+            # A scan may have used this camera, and a newer one replaced it,
+            # while this timer waited for the lock.
+            if self._hold is threading.current_thread():
+                log.info("no scan followed prepare; camera closed")
+                self._release_camera()
 
     # ---------- core ops ----------
 
@@ -125,37 +165,38 @@ class FaceService:
             log.info("verify skipped: camera leased out to enrollment")
             return False, 1.0, False
         matches = 0
+        judged = 0
         best = 1.0
         real_seen = False
         with self._cam_lock:
-            cam = self._get_camera() if self.cfg.persistent_camera else Camera(
-                self.cfg.camera_index, self.cfg.camera_warmup_frames
-            )
-            if not self.cfg.persistent_camera:
-                cam.open()
-            try:
-                # drain stale buffered frames
-                for _ in range(2):
-                    cam.read()
-                for _ in range(self.cfg.verify_frames):
-                    frame = cam.read()
-                    if frame is None:
-                        continue
-                    try:
-                        ok, dist, real = self.recog.verify_frame(frame)
-                    except Exception as e:
-                        log.warning("verify error: %s", e)
-                        continue
-                    real_seen = real_seen or real
-                    if dist < best:
-                        best = dist
-                    if ok:
-                        matches += 1
-                        if matches >= self.cfg.verify_required:
-                            return True, best, True
-            finally:
-                if not self.cfg.persistent_camera:
-                    cam.close()
+            cam = self._get_camera()
+            # drain stale buffered frames
+            for _ in range(2):
+                cam.read()
+            deadline = time.monotonic() + FACE_WAIT_S
+            while judged < self.cfg.verify_frames and time.monotonic() < deadline:
+                frame = cam.read()
+                if frame is None:
+                    time.sleep(0.03)
+                    continue
+                try:
+                    result = self.recog.verify_frame(frame)
+                except Exception as e:
+                    log.warning("verify error: %s", e)
+                    judged += 1
+                    continue
+                if result is None:  # nobody in frame yet
+                    real_seen = True
+                    continue
+                judged += 1
+                ok, dist, real = result
+                real_seen = real_seen or real
+                if dist < best:
+                    best = dist
+                if ok:
+                    matches += 1
+                    if matches >= self.cfg.verify_required:
+                        return True, best, True
         return False, best, real_seen
 
     def _presence_probe(self) -> tuple[bool, bool]:
@@ -176,52 +217,36 @@ class FaceService:
 
     def _presence_probe_recognition(self) -> tuple[bool, bool]:
         with self._cam_lock:
-            cam = self._get_camera() if self.cfg.persistent_camera else Camera(
-                self.cfg.camera_index, self.cfg.camera_warmup_frames
-            )
-            if not self.cfg.persistent_camera:
-                cam.open()
-            try:
-                for _ in range(2):
-                    cam.read()
-                for _ in range(3):
-                    frame = cam.read()
-                    if frame is None:
-                        continue
-                    try:
-                        ok, _dist, real = self.recog.verify_frame(frame)
-                    except Exception:
-                        continue
-                    if ok:
-                        return True, real
-            finally:
-                if not self.cfg.persistent_camera:
-                    cam.close()
+            cam = self._get_camera()
+            for _ in range(2):
+                cam.read()
+            for _ in range(3):
+                frame = cam.read()
+                if frame is None:
+                    continue
+                try:
+                    result = self.recog.verify_frame(frame)
+                except Exception:
+                    continue
+                if result and result[0]:
+                    return True, result[2]
         return False, False
 
     def _presence_probe_detection(self) -> tuple[bool, bool]:
         with self._cam_lock:
-            cam = self._get_camera() if self.cfg.persistent_camera else Camera(
-                self.cfg.camera_index, self.cfg.camera_warmup_frames
-            )
-            if not self.cfg.persistent_camera:
-                cam.open()
-            try:
-                for _ in range(2):
-                    cam.read()
-                for _ in range(5):
-                    frame = cam.read()
-                    if frame is None:
-                        continue
-                    try:
-                        if self.detector.has_face(frame):
-                            return True, True
-                    except Exception as e:
-                        log.warning("detector error: %s", e)
-                        continue
-            finally:
-                if not self.cfg.persistent_camera:
-                    cam.close()
+            cam = self._get_camera()
+            for _ in range(2):
+                cam.read()
+            for _ in range(5):
+                frame = cam.read()
+                if frame is None:
+                    continue
+                try:
+                    if self.detector.has_face(frame):
+                        return True, True
+                except Exception as e:
+                    log.warning("detector error: %s", e)
+                    continue
         return False, True
 
     # ---------- pipe ----------
@@ -255,6 +280,9 @@ class FaceService:
         cmd = req.get("cmd")
         if cmd == "ping":
             return {"ok": True, "pong": True}
+
+        if cmd == "prepare":
+            return {"ok": True}  # _serve_one opens the camera after replying
 
         if cmd == "status":
             return self._status()
@@ -325,27 +353,40 @@ class FaceService:
             win32pipe.PIPE_UNLIMITED_INSTANCES,
             65536, 65536, 0, sa,
         )
+        cmd = None
         try:
             win32pipe.ConnectNamedPipe(handle, None)
             _hr, data = win32file.ReadFile(handle, 65536)
             req = json.loads(data.decode("utf-8"))
-            log.info("request cmd=%s", req.get("cmd"))
+            cmd = req.get("cmd")
+            log.info("request cmd=%s", cmd)
+            t0 = time.monotonic()
             try:
                 resp = self._handle(req)
             except Exception as e:
                 log.exception("handler error")
                 resp = {"ok": False, "reason": f"exception: {e}"}
-            win32file.WriteFile(handle, (json.dumps(resp) + "\n").encode("utf-8"))
+            log.info("handled cmd=%s ok=%s in %.2fs",
+                     cmd, resp.get("ok"), time.monotonic() - t0)
             try:
+                win32file.WriteFile(handle, (json.dumps(resp) + "\n").encode("utf-8"))
                 win32file.FlushFileBuffers(handle)
-            except pywintypes.error:
-                pass
+            except pywintypes.error as e:
+                # Normal for a prepare that timed out while the camera opened.
+                log.info("client left before the reply to cmd=%s: %s", cmd, e.strerror)
         finally:
             try:
                 win32pipe.DisconnectNamedPipe(handle)
             except pywintypes.error:
                 pass
             win32file.CloseHandle(handle)
+            # Opening or closing the webcam is slow; do it after the client
+            # has its reply.
+            if cmd == "prepare":
+                self._prepare_camera()
+            elif cmd in ("verify", "unlock", "presence") and not self.cfg.persistent_camera:
+                with self._cam_lock:
+                    self._release_camera()
 
     def _warmup(self) -> None:
         """Load enrollment, preload heavy models so the first real call is fast."""
@@ -371,13 +412,13 @@ class FaceService:
         except Exception as e:
             log.warning("model warmup failed: %s", e)
 
-        # Also warm up the camera (open + close if not persistent)
+        # A non-persistent camera is reopened per request, so opening it here
+        # would only delay the pipe and flash the LED at logon.
+        if not self.cfg.persistent_camera:
+            return
         try:
-            cam = self._get_camera()
-            cam.read()
-            log.info("camera warmup ok (persistent=%s)", self.cfg.persistent_camera)
-            if not self.cfg.persistent_camera:
-                self._release_camera()
+            self._get_camera().read()
+            log.info("camera warmup ok")
         except Exception as e:
             log.warning("camera warmup failed: %s", e)
 

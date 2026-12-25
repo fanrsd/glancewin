@@ -22,7 +22,8 @@ class Camera:
         # zombie capture + waiting a beat is enough for DirectShow to
         # hand the real device back.
         for attempt in range(3):
-            for backend in (cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY):
+            # MSMF first: DirectShow streams black for seconds on this webcam.
+            for backend in (cv2.CAP_MSMF, cv2.CAP_DSHOW, cv2.CAP_ANY):
                 cap = cv2.VideoCapture(self.index, backend)
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
@@ -58,9 +59,9 @@ class Camera:
         prev = None
         settled = 0
         for i in range(budget):
-            ok, frame = cap.read()
-            time.sleep(0.03)
+            ok, frame = cap.read()  # blocks until the next frame
             if not ok or frame is None:
+                time.sleep(0.03)
                 continue
             mean = float(frame.mean())
             if mean <= self.DARK_MEAN:

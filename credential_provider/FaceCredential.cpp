@@ -55,6 +55,9 @@ IFACEMETHODIMP FaceCredential::SetSelected(BOOL* pbAutoLogon) {
     // continuous re-scanning whenever the lock screen redraws or the tile
     // is re-selected, and gives the user explicit control over each attempt.
     *pbAutoLogon = FALSE;
+    // Only wake the webcam, which can take several seconds from cold. The
+    // service closes it again if no scan follows.
+    RequestPrepare();
     m_status = L"Press the arrow to scan your face";
     if (m_pEvents) m_pEvents->SetFieldString(this, FIELD_STATUS, m_status.c_str());
     return S_OK;

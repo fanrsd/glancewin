@@ -140,14 +140,17 @@ class Recognizer:
         nb = b / (np.linalg.norm(b) + 1e-9)
         return float(1.0 - np.dot(na, nb))  # cosine *distance*
 
-    def verify_frame(self, bgr: np.ndarray) -> tuple[bool, float, bool]:
-        """(is_match, best_distance, is_real). is_real False if spoof-flagged."""
+    def verify_frame(self, bgr: np.ndarray) -> tuple[bool, float, bool] | None:
+        """(is_match, best_distance, is_real), or None if no face is in frame.
+
+        is_real is False if spoof-flagged.
+        """
         if self._refs is None and not self.load():
             raise RuntimeError("No enrollment found. Run enroll first.")
 
         face = self._detect(bgr)
         if face is None:
-            return False, 1.0, True
+            return None
 
         if self.cfg.anti_spoofing:
             from .liveness import is_live

@@ -28,6 +28,10 @@ Output: `build\Release\FaceCredentialProvider.dll`.
 .\register.ps1 -Action register
 ```
 
+This copies the DLL to `C:\Program Files\FaceUnlock` and registers it there.
+LogonUI loads it as `SYSTEM`, so it must not sit in a folder that ordinary
+accounts can write to.
+
 To remove: `.\register.ps1 -Action unregister`.
 
 Registration writes:
@@ -42,10 +46,11 @@ tile should appear.
 ## How it talks to the Python service
 
 1. User selects the Face Unlock tile on lock screen.
-2. `SetSelected` returns `*pbAutoLogon = TRUE`, so LogonUI immediately calls
-   `GetSerialization`.
+2. `SetSelected` sends `{"cmd":"prepare"}` in the background. The service
+   opens the webcam and closes it after 15 s if no scan follows. Nothing is
+   verified until the user presses the arrow.
 3. `GetSerialization` opens `\\.\pipe\FaceUnlock`, sends
-   `{"cmd":"unlock"}`, and waits up to 45 s.
+   `{"cmd":"unlock"}`, and waits up to 12 s.
 4. `FaceService` performs the camera capture + OpenCV SFace verify +
    liveness check, decrypts the DPAPI password blob, and returns
    `{"ok":true,"username":"...","password":"...","domain":"..."}`.
