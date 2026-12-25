@@ -6,7 +6,8 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import multiprocessing
 
-from .service import main
+# Absolute: PyInstaller runs this file as a plain script, with no parent package.
+from face_service.service import main
 
 if __name__ == "__main__":
     # On Windows, freeze_support prevents child processes from re-running main
